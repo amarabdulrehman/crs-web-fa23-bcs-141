@@ -1,30 +1,35 @@
-// Mock CRS API: GET /api/v1/courses?department=CS&simulate=error|slow
+// Mock CRS API: GET /api/v1/courses?department=CS&q=web
+// Assignment 4: the query string is validated with a schema (B3) and the endpoint is rate limited (B4).
 import { NextResponse, type NextRequest } from 'next/server';
-import { COURSES } from '@/lib/server/mock-db';
-import { DEPARTMENTS, isDepartment } from '@/lib/api';
+import { z } from 'zod';
+import { DEPARTMENTS } from '@/lib/api';
+import { listCourses, stateDemosEnabled } from '@/lib/server/crs';
+import { rateLimit, tooManyRequests } from '@/lib/server/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
+const QuerySchema = z.object({
+  department: z.string().max(20).optional()
+    .transform(v => (v ?? '').split(',').filter(Boolean))
+    .pipe(z.array(z.enum(DEPARTMENTS)).max(DEPARTMENTS.length)),
+  q: z.string().trim().max(50).regex(/^[\w .-]*$/).optional(),
+  simulate: z.enum(['slow', 'empty', 'error']).optional()
+    .refine(v => v === undefined || stateDemosEnabled(), 'simulate is disabled in production'),
+}).strict();
+
 export async function GET(req: NextRequest) {
-  const sp = req.nextUrl.searchParams;
-  const simulate = sp.get('simulate');
-  await new Promise(r => setTimeout(r, simulate === 'slow' ? 3000 : 600)); // makes loading.tsx visible
+  const rl = rateLimit(req);
+  if (rl.limited) return tooManyRequests(rl.retryAfter);
 
-  if (simulate === 'empty') return NextResponse.json({ data: [], meta: { total: 0 } });
-  if (simulate === 'error') {
-    return NextResponse.json({ error: { code: 'INTERNAL', message: 'Simulated database outage' } }, { status: 500 });
+  const parsed = QuerySchema.safeParse(Object.fromEntries(req.nextUrl.searchParams));
+  if (!parsed.success) {
+    return NextResponse.json({ error: { code: 'VALIDATION', message: 'Invalid query parameters' } }, { status: 400 });
   }
-
-  const departments = (sp.get('department') ?? '').split(',').filter(Boolean);
-  const bad = departments.filter(d => !isDepartment(d));
-  if (bad.length) {
-    return NextResponse.json(
-      { error: { code: 'VALIDATION', message: `department must be one of: ${DEPARTMENTS.join(', ')}` } },
-      { status: 422 },
-    );
+  const { department, q, simulate } = parsed.data;
+  try {
+    const data = await listCourses(department, q, simulate);
+    return NextResponse.json({ data, meta: { total: data.length } });
+  } catch {
+    return NextResponse.json({ error: { code: 'INTERNAL', message: 'Something went wrong' } }, { status: 500 });
   }
-  const q = (sp.get('q') ?? '').toLowerCase();
-  const data = COURSES.filter(c => (departments.length ? departments.includes(c.department) : true))
-    .filter(c => (q ? c.title.toLowerCase().includes(q) || c.code.toLowerCase().includes(q) : true));
-  return NextResponse.json({ data, meta: { total: data.length } });
 }

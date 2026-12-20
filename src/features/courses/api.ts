@@ -1,12 +1,8 @@
 import 'server-only';
-import { apiUrl, type Course, type Department } from '@/lib/api';
+import type { Course, Department } from '@/lib/api';
+import { listCourses } from '@/lib/server/crs';
 
+// Reads through the data access layer instead of calling the public API over HTTP.
 export async function getCourses(department: Department | null, simulate?: string): Promise<Course[]> {
-  const qs = new URLSearchParams();
-  if (department) qs.set('department', department);
-  if (simulate) qs.set('simulate', simulate);
-  const res = await fetch(apiUrl(`/api/v1/courses?${qs}`), { cache: 'no-store' });
-  if (!res.ok) throw new Error(`CRS API responded ${res.status}`);
-  const body = (await res.json()) as { data: Course[] };
-  return body.data;
+  return listCourses(department ? [department] : [], '', simulate);
 }

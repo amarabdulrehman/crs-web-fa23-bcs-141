@@ -1,17 +1,29 @@
-// Mock CRS API: GET/PATCH /api/v1/students/me. The server validates again: client validation is only a courtesy.
+// Mock CRS API: GET/PATCH /api/v1/students/me.
+// Assignment 4 (B2): authorization is checked inside the Route Handler, not left to the UI or middleware.
 import { NextResponse, type NextRequest } from 'next/server';
-import { me, TAKEN_EMAILS } from '@/lib/server/mock-db';
 import { profileSchema } from '@/features/profile/schema';
+import { getProfile, updateProfileData } from '@/lib/server/crs';
+import { getSession } from '@/lib/server/session';
+import { rateLimit, tooManyRequests } from '@/lib/server/rate-limit';
 
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
-  return NextResponse.json({ data: me });
+const unauthorized = () =>
+  NextResponse.json({ error: { code: 'UNAUTHORIZED', message: 'Sign in to access your profile' } }, { status: 401 });
+
+export async function GET(req: NextRequest) {
+  const rl = rateLimit(req);
+  if (rl.limited) return tooManyRequests(rl.retryAfter);
+  if (!(await getSession())) return unauthorized();
+  return NextResponse.json({ data: await getProfile() });
 }
 
 export async function PATCH(req: NextRequest) {
-  const body = await req.json().catch(() => null);
-  const parsed = profileSchema.safeParse(body);
+  const rl = rateLimit(req);
+  if (rl.limited) return tooManyRequests(rl.retryAfter);
+  if (!(await getSession())) return unauthorized();
+
+  const parsed = profileSchema.safeParse(await req.json().catch(() => null));
   if (!parsed.success) {
     return NextResponse.json({
       error: {
@@ -19,19 +31,13 @@ export async function PATCH(req: NextRequest) {
         message: 'Request body failed validation',
         details: parsed.error.issues.map(i => ({ field: String(i.path[0] ?? ''), message: i.message })),
       },
-    }, { status: 422 });
+    }, { status: 400 });
   }
-  await new Promise(r => setTimeout(r, 500));
-  const { name, email, semester } = parsed.data;
-  if (TAKEN_EMAILS.has(email.toLowerCase())) {
+  const result = await updateProfileData(parsed.data);
+  if (!result.ok) {
     return NextResponse.json({
-      error: { code: 'EMAIL_TAKEN', message: 'This email is already used by another student',
-        details: [{ field: 'email', message: 'This email is already used by another student' }] },
-    }, { status: 409 });
+      error: { code: result.code, message: result.message, details: result.field ? [{ field: result.field, message: result.message }] : undefined },
+    }, { status: result.status });
   }
-  if (name.toLowerCase() === 'crash') {
-    return NextResponse.json({ error: { code: 'INTERNAL', message: 'Profile service is unavailable, try again later' } }, { status: 503 });
-  }
-  Object.assign(me, { name, email, semester });
-  return NextResponse.json({ data: me });
+  return NextResponse.json({ data: result.data });
 }
